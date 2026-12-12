@@ -12,9 +12,10 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-URL = "https://www.kufar.by/l/r~gomel/mobilnye-telefony/mt~apple-iphone-15-pro"
+PAGE_URL = "https://www.kufar.by/l/r~gomel/mobilnye-telefony/mt~apple-iphone-15-pro"
+API_URL = "https://api.kufar.by/search-api/v2/search/rendered-paginated"
 STATE_FILE = BASE_DIR / "seen_ads.json"
-DISCOUNT_THRESHOLD = 0.18  # Выгодно, если цена ниже медианы на 18%+
+DISCOUNT_THRESHOLD = 0.18
 ALLOWED_STORAGES = {"256GB", "512GB", "1TB"}
 
 STOP_WORDS = [
@@ -24,15 +25,17 @@ STOP_WORDS = [
 ]
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+    "Referer": PAGE_URL,
 }
 
 
 def is_exact_15_pro(text: str) -> bool:
     t = text.lower()
-    has_15_pro = bool(re.search(r"\b15\s*pro\b", t)) or "iphone 15 pro" in t
-    is_pro_max = bool(re.search(r"\bpro\s*max\b", t)) or "про макс" in t
+    has_15_pro = bool(re.search(r"\b15\s*pro\b", t)) or "iphone 15 pro" in t or "15pro" in t
+    is_pro_max = bool(re.search(r"\bpro\s*max\b", t)) or "про макс" in t or "promax" in t
     return has_15_pro and not is_pro_max
 
 
@@ -49,7 +52,7 @@ def is_gomel_only(text: str) -> bool:
 
 def detect_storage(text: str) -> str | None:
     t = text.lower()
-    if re.search(r"\b1\s*tb\b|\b1024\s*(gb|гб)?\b", t):
+    if re.search(r"\b1\s*(tb|тб)\b|\b1024\s*(gb|гб)?\b", t):
         return "1TB"
     if re.search(r"\b512\s*(gb|гб)?\b", t):
         return "512GB"
@@ -75,20 +78,81 @@ def has_stop_words(text: str) -> bool:
     return any(word in t for word in STOP_WORDS)
 
 
-def fetch_listings() -> list[dict]:
-    resp = requests.get(URL, headers=HEADERS, timeout=20)
+def fetch_via_api() -> list[dict]:
+    params = {
+        "cat": "17010",
+        "lang": "ru",
+        "query": "iphone 15 pro",
+        "rgn": "2",
+        "size": "100",
+    }
+    resp = requests.get(API_URL, params=params, headers=HEADERS, timeout=20)
     resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+    data = resp.json()
+    ads = data.get("ads", [])
+    print(f"[API] Получено сырых объявлений: {len(ads)}")
 
     items = []
-    for link in soup.select("a[href*='/vi/']"):
-        href = link.get("href", "")
-        match_id = re.search(r"/vi/[^/]+/(\d+)", href)
-        if not match_id:
+    for ad in ads:
+        ad_id = str(ad.get("ad_id", ""))
+        subject = ad.get("subject", "")
+        full_url = ad.get("ad_link") or f"https://www.kufar.by/item/{ad_id}"
+
+        param_texts = []
+        for p in ad.get("ad_parameters", []):
+            val = p.get("vl") or p.get("v")
+            if isinstance(val, list):
+                param_texts.extend(str(x) for x in val)
+            elif val is not None:
+                param_texts.append(str(val))
+
+        combined_text = f"{subject} {' '.join(param_texts)}"
+
+        if not is_exact_15_pro(combined_text):
+            continue
+        if not is_gomel_only(combined_text):
             continue
 
+        storage = detect_storage(combined_text)
+        if storage not in ALLOWED_STORAGES:
+            continue
+
+        raw_price = ad.get("price_byn")
+        if not raw_price:
+            continue
+        try:
+            price = float(raw_price) / 100.0
+        except (TypeError, ValueError):
+            continue
+        if not (500 <= price <= 10000):
+            continue
+
+        items.append({
+            "id": ad_id,
+            "title": f"{subject} ({', '.join(param_texts[:4])})"[:160],
+            "price": price,
+            "storage": storage,
+            "url": full_url,
+        })
+
+    return list({item["id"]: item for item in items}.values())
+
+
+def fetch_via_html() -> list[dict]:
+    resp = requests.get(PAGE_URL, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    links = soup.select("a[href*='/item/']")
+    print(f"[HTML] Найдено ссылок /item/: {len(links)}")
+
+    items = []
+    for link in links:
+        href = link.get("href", "")
+        match_id = re.search(r"/item/(\d+)", href)
+        if not match_id:
+            continue
         ad_id = match_id.group(1)
-        full_url = href if href.startswith("http") else f"https://www.kufar.by{href}"
+        full_url = href if href.startswith("http") else f"https://www.kufar.by{href.split('?')[0]}"
         text_block = link.get_text(" ", strip=True)
 
         if not is_exact_15_pro(text_block):
@@ -112,8 +176,17 @@ def fetch_listings() -> list[dict]:
             "url": full_url,
         })
 
-    unique = {item["id"]: item for item in items}
-    return list(unique.values())
+    return list({item["id"]: item for item in items}.values())
+
+
+def fetch_listings() -> list[dict]:
+    try:
+        items = fetch_via_api()
+        if items:
+            return items
+    except Exception as e:
+        print(f"[API] Ошибка запроса: {e}, переключаюсь на HTML...")
+    return fetch_via_html()
 
 
 def send_telegram(message: str) -> None:
@@ -135,7 +208,7 @@ def main() -> None:
     seen = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
     listings = fetch_listings()
     if not listings:
-        print("Подходящих объявлений не найдено (или изменилась верстка Kufar).")
+        print("Подходящих объявлений не найдено даже через API/HTML.")
         return
 
     by_storage: dict[str, list[float]] = {}
@@ -178,6 +251,8 @@ def main() -> None:
 
     STATE_FILE.write_text(json.dumps(seen, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Отобрано лотов (Гомель, 15 Pro, 256 ГБ+): {len(listings)}")
+    for s, vals in by_storage.items():
+        print(f"  - {s}: {len(vals)} шт., медиана ~{int(statistics.median(vals))} р., мин. {int(min(vals))} р.")
 
 
 if __name__ == "__main__":
